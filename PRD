@@ -1,0 +1,151 @@
+# PRD: Estimador Inteligente
+### Versión 2.0 — Actualizado: Mayo 2026
+
+---
+
+## 1. Objetivo del Producto
+
+Desarrollar una aplicación de uso local que actúe como un **consultor senior de estimaciones**. El sistema extrae datos de una card de Jira (vía ID o URL), busca contextos históricos similares en una base de datos Supabase existente y aplica un razonamiento de IA avanzado antes de ejecutar una simulación probabilística de Monte Carlo para predecir el esfuerzo en Story Points.
+
+**Propuesta de valor central:**
+> "No estimamos desde cero. Aprendemos del historial real de tu equipo."
+
+---
+
+## 2. Arquitectura de Datos (Supabase)
+
+### Tabla principal: `public.historico_estimaciones`
+
+| Columna | Tipo | Uso en el sistema |
+|---|---|---|
+| `id_jira` | text | Identificador único del ticket. Usado para citar referencias. |
+| `titulo` | text | Título de la tarea. Contexto semántico y de razonamiento. |
+| `descripcion_limpia` | text | Descripción técnica. Columna principal para búsqueda vectorial. |
+| `story_points` | numeric | Esfuerzo histórico. Columna principal para Monte Carlo. |
+| `tipo_incidencia` | text | Ej: `Historia`, `Bug`. La IA no estima un Bug igual que una Historia. |
+| `prioridad` | text | Ej: `Medium`, `Highest`. Factor de contexto para el razonamiento. |
+| `componentes` | text | Ej: `Backend API`. Determina si la complejidad técnica es comparable. |
+| `fecha_finalizacion` | timestamptz | Opcional. Para dar más peso a tickets más recientes. |
+| `estimacion_ia` | text | Estimación previa hecha por la IA. Parte del feedback loop. |
+| `feedback_estimacion_ia` | text | Corrección humana a una estimación pasada. Fuente de aprendizaje. |
+
+### Tabla de caché: `public.estimaciones_cache`
+
+| Columna | Tipo | Uso |
+|---|---|---|
+| `id_jira` | text | ID del ticket estimado (Clave Primaria). Garantiza persistencia. |
+| `p50` | numeric | Percentil 50 de la última estimación. |
+| `p85` | numeric | Percentil 85 de la última estimación. |
+| `justificacion` | text | Texto Markdown de la última justificación de la IA. |
+| `tickets_ponderados` | jsonb | Array de tickets usados con sus pesos. |
+
+---
+
+## 3. Flujo de Trabajo Inteligente
+
+```
+[Usuario ingresa URL de Jira]
+        ↓
+[1. Extracción vía Jira API]
+   titulo, descripcion, tipo_incidencia, componentes
+        ↓
+[2. Verificación de caché]
+   Buscar el id_jira en estimaciones_cache
+   Si SÍ existe y toggle force desactivado → cargar resultado inmediato (sin gastar tokens)
+   Si NO existe o toggle force activado → continuar flujo
+        ↓
+[3. Búsqueda Semántica (Supabase + pgvector)]
+   Embedding de descripcion_limpia → RPC match_historico_estimaciones
+   Recupera los 10 tickets históricos más similares
+        ↓
+[4. Capa de Razonamiento (Gemini 2.5 Flash)]
+   Analiza similitud técnica, componentes, tipo y feedback histórico
+   Devuelve: justificacion (Markdown) + tickets_ponderados (con pesos)
+        ↓
+[5. Simulación Monte Carlo (10,000 iteraciones, local con NumPy)]
+   Inputs: story_points × peso de cada ticket validado
+   Outputs: P50 (estimación recomendada) y P85 (escenario pesimista)
+        ↓
+[6. Guardado en caché (Supabase)]
+   Almacena resultado para futuras consultas del mismo ticket.
+   (INSERT si es nuevo, UPDATE si se forzó re-estimación)
+        ↓
+[7. Visualización en UI (Streamlit)]
+   Transición de una a dos columnas.
+   Columna izquierda: controles, log persistente de pipeline y métricas
+   Columna derecha: justificación Markdown completa con hipervínculos a Jira
+```
+
+---
+
+## 4. Requisitos Funcionales
+
+| ID | Requisito | Estado |
+|---|---|---|
+| RF1 | Extracción de datos de Jira vía API REST | ✅ Implementado |
+| RF2 | Búsqueda vectorial semántica con `gemini-embedding-2` (768 dims) | ✅ Implementado |
+| RF3 | Filtro pre-LLM: truncar descripción a 300 chars, campos esenciales | ✅ Implementado |
+| RF4 | Motor de razonamiento con Gemini 2.5 Flash (JSON estructurado) | ✅ Implementado |
+| RF5 | Feedback loop: la IA lee `estimacion_ia` y `feedback_estimacion_ia` | ✅ Implementado |
+| RF6 | Simulación Monte Carlo ponderada (10,000 iter., NumPy) | ✅ Implementado |
+| RF7 | Caché estricta basada directamente en ID de Jira (sin hash) | ✅ Implementado |
+| RF8 | Toggle para forzar re-estimación manual ignorando caché | ✅ Implementado |
+| RF9 | UI dark mode con tema verde esmeralda (`#10b981`) | ✅ Implementado |
+| RF10 | Landing Page centrada con ilustración estática AI-generated e hipervínculos dinámicos a Jira | ✅ Implementado |
+
+---
+
+## 5. Formato de Salida en la UI
+
+### Estado Inicial (Landing Page)
+- **Diseño de Columna Única Centrada**: (`st.columns([1, 2, 1])`) para focalizar la atención.
+- Propuesta de valor ("POWERED BY IA...").
+- Título principal "Estimador Inteligente".
+- Input de URL/ID de Jira y Toggle "Forzar re-estimación".
+- Ilustración dinámica estilo manuscrito de 3 pasos (AI-generated PNG).
+- Notas aclaratorias sobre comportamiento de caché y re-estimación.
+
+### Estado Activo (Resultados)
+- Transición fluida a **Diseño de Dos Columnas (30% / 70%)**.
+
+#### Columna izquierda (30%)
+- Controles de análisis (Input, Toggle, Botón).
+- **Log del Pipeline:** Historial persistente de pasos ejecutados ("Cache hit", "Simulación", etc.).
+- Tarjeta: datos del ticket analizado con enlace directo al ID de Jira.
+- Métricas: P50, P85, Nivel de confianza.
+- Popover técnico: tickets ponderados usados (JSON).
+
+#### Columna derecha (70%)
+- Justificación completa de EstimadorIA en Markdown, con los 3 bloques obligatorios:
+  1. **Similitud:** análisis general.
+  2. **Actividades similares:** lista de IDs.
+  3. **Lecciones aprendidas:** resumen consolidado de feedback.
+- *Nota: Todos los IDs de Jira (e.g. `PROJ-123`) generados en la justificación se detectan vía regex y se transforman automáticamente en links clickeables al servidor de Jira.*
+
+---
+
+## 6. Formato de Justificación (Output de IA)
+
+La IA devuelve **siempre** esta estructura Markdown:
+
+```markdown
+- **Similitud:** [Explicación de por qué los tickets históricos son o no son similares]
+
+- **Actividades similares:**
+  * [ID-TICKET] - [Título del ticket]
+  * [ID-TICKET] - [Título del ticket]
+
+- **Lecciones aprendidas:** [Párrafo consolidado con las lecciones del equipo. Un solo bloque, no repetido por ticket]
+```
+
+> **Restricción técnica:** La IA tiene prohibido usar comillas dobles (`"`) dentro de campos de texto del JSON para evitar errores de parseo.
+
+---
+
+## 7. Nivel de Confianza
+
+| Referencias usadas | Nivel |
+|---|---|
+| 5 o más | Alto |
+| 2 a 4 | Medio |
+| 1 o menos | Bajo |

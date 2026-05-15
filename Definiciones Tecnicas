@@ -1,0 +1,312 @@
+# Definiciones Técnicas — Estimador Inteligente
+### Guía completa para levantar la aplicación desde cero
+
+---
+
+> **Objetivo de este documento:** Cualquier persona que lo lea debe poder instalar, configurar y ejecutar la aplicación en su propia computadora sin necesidad de contexto adicional.
+
+---
+
+## 1. Stack Tecnológico
+
+| Capa | Tecnología | Versión | Rol |
+|---|---|---|---|
+| UI | Streamlit | 1.33.0 | Interfaz web local |
+| Base de datos | Supabase (PostgreSQL + pgvector) | Cloud | Historial + caché |
+| LLM | Gemini 2.5 Flash | API Google | Razonamiento y ponderación |
+| Embeddings | gemini-embedding-2 | API Google | Búsqueda semántica vectorial |
+| Simulación | NumPy | 1.26.4 | Monte Carlo local (10,000 iter.) |
+| API externa | Jira REST API v2 | Cloud | Extracción de datos del ticket |
+| Lenguaje | Python | 3.11+ | Backend completo |
+
+---
+
+## 2. Estructura del Proyecto
+
+```
+Mr Estimator/
+├── app.py                    ← Punto de entrada. UI Streamlit completa.
+├── requirements.txt          ← Dependencias Python
+├── .env                      ← Variables de entorno (NO versionar)
+├── .streamlit/
+│   └── config.toml           ← Tema dark mode + color primario verde
+├── src/
+│   ├── jira_client.py        ← Extracción de datos de Jira (REST API v2)
+│   ├── supabase_client.py    ← Embeddings, búsqueda vectorial y caché
+│   ├── ai_reasoner.py        ← Prompt engineering + llamada a Gemini
+│   └── monte_carlo.py        ← Simulación estadística local (NumPy)
+├── scripts/
+│   └── seed_embeddings.py    ← Script para poblar vectores históricos
+└── supabase/
+    └── setup_vector.sql      ← SQL para configurar pgvector en Supabase
+```
+
+---
+
+## 3. Requisitos Previos
+
+Antes de instalar, necesitás tener:
+
+1. **Python 3.11 o superior** → [python.org/downloads](https://www.python.org/downloads/)
+2. **Una cuenta de Supabase** (gratuita) → [supabase.com](https://supabase.com)
+3. **Una API Key de Google AI Studio** (Gemini) → [aistudio.google.com](https://aistudio.google.com/apikey)
+4. **Una cuenta de Jira con API Token** → [id.atlassian.com/manage-profile/security/api-tokens](https://id.atlassian.com/manage-profile/security/api-tokens)
+
+---
+
+## 4. Instalación Paso a Paso
+
+### Paso 1 — Clonar o copiar el proyecto
+
+Copiar toda la carpeta `Mr Estimator` en tu computador.
+
+### Paso 2 — Crear entorno virtual
+
+```bash
+# Desde dentro de la carpeta del proyecto
+python -m venv .venv
+
+# Activar en Windows
+.venv\Scripts\activate
+
+# Activar en Mac/Linux
+source .venv/bin/activate
+```
+
+### Paso 3 — Instalar dependencias
+
+```bash
+pip install -r requirements.txt
+```
+
+### Paso 4 — Crear el archivo `.env`
+
+Crear un archivo llamado `.env` en la raíz del proyecto con este contenido:
+
+```env
+# Google Gemini (LLM + Embeddings)
+GEMINI_API_KEY=tu_api_key_de_google_ai_studio
+
+# Supabase
+SUPABASE_URL=https://xxxx.supabase.co
+SUPABASE_KEY=tu_service_role_key_de_supabase
+
+# Jira
+JIRA_SERVER_URL=https://tu-empresa.atlassian.net
+JIRA_USER_EMAIL=tu-email@empresa.com
+JIRA_API_TOKEN=tu_api_token_de_jira
+```
+
+> ⚠️ **Nunca compartas ni subas a git el archivo `.env`**. Contiene credenciales privadas.
+
+---
+
+## 5. Configuración de Supabase
+
+### 5.1 — Habilitar pgvector
+
+En el **SQL Editor** de Supabase, ejecutar:
+
+```sql
+-- Habilitar extensión de vectores
+CREATE EXTENSION IF NOT EXISTS vector;
+```
+
+### 5.2 — Tabla principal de historial
+
+La tabla `historico_estimaciones` debe existir con al menos estas columnas:
+
+```sql
+CREATE TABLE IF NOT EXISTS public.historico_estimaciones (
+    id              bigserial PRIMARY KEY,
+    id_jira         text NOT NULL,
+    titulo          text,
+    descripcion_limpia text,
+    story_points    numeric,
+    tipo_incidencia text,
+    prioridad       text,
+    componentes     text,
+    fecha_finalizacion timestamptz,
+    estimacion_ia   text,
+    feedback_estimacion_ia text,
+    embedding       vector(768)   -- columna vectorial para búsqueda semántica
+);
+```
+
+> Si ya tenés la tabla sin la columna `embedding`, agregarla con:
+> ```sql
+> ALTER TABLE historico_estimaciones ADD COLUMN embedding vector(768);
+> ```
+
+### 5.3 — Función RPC de búsqueda vectorial
+
+Esta función es la que ejecuta la búsqueda por similitud de coseno. Ejecutar en el SQL Editor:
+
+```sql
+CREATE OR REPLACE FUNCTION match_historico_estimaciones(
+    query_embedding vector(768),
+    match_threshold float,
+    match_count     int
+)
+RETURNS TABLE (
+    id                     bigint,
+    id_jira                text,
+    titulo                 text,
+    descripcion_limpia     text,
+    story_points           numeric,
+    tipo_incidencia        text,
+    prioridad              text,
+    componentes            text,
+    estimacion_ia          text,
+    feedback_estimacion_ia text,
+    similarity             float
+)
+LANGUAGE sql STABLE
+AS $$
+    SELECT
+        id,
+        id_jira,
+        titulo,
+        descripcion_limpia,
+        story_points,
+        tipo_incidencia,
+        prioridad,
+        componentes,
+        estimacion_ia,
+        feedback_estimacion_ia,
+        1 - (embedding <=> query_embedding) AS similarity
+    FROM historico_estimaciones
+    WHERE embedding IS NOT NULL
+      AND 1 - (embedding <=> query_embedding) > match_threshold
+    ORDER BY similarity DESC
+    LIMIT match_count;
+$$;
+```
+
+### 5.4 — Tabla de caché de estimaciones
+
+```sql
+CREATE TABLE IF NOT EXISTS public.estimaciones_cache (
+    id_jira             text PRIMARY KEY,
+    p50                 numeric,
+    p85                 numeric,
+    confianza           text,
+    justificacion       text,
+    tickets_ponderados  jsonb,
+    created_at          timestamptz DEFAULT now(),
+    updated_at          timestamptz DEFAULT now()
+);
+```
+
+### 5.5 — Poblar embeddings de tickets históricos
+
+Si la tabla ya tiene datos pero sin `embedding`, ejecutar el script:
+
+```bash
+python scripts/seed_embeddings.py
+```
+
+Este script lee todos los registros sin embedding, genera el vector con `gemini-embedding-2` (768 dimensiones) y los guarda en Supabase.
+
+---
+
+## 6. Ejecución de la Aplicación
+
+```bash
+# Con el entorno virtual activado, desde la raíz del proyecto:
+streamlit run app.py
+```
+
+La app abrirá automáticamente en `http://localhost:8501`.
+
+---
+
+## 7. Decisiones Técnicas Clave
+
+### 7.1 — Por qué Gemini 2.5 Flash y no GPT-4
+
+- **Costo:** Gemini 2.5 Flash tiene una capa gratuita generosa suficiente para uso interno.
+- **Integración:** La misma API Key sirve para LLM y para embeddings, simplificando la configuración.
+- **Velocidad:** Flash es notablemente más rápido que modelos Pro para tareas de razonamiento estructurado.
+
+### 7.2 — Por qué embeddings de 768 dimensiones y no 1536
+
+- `gemini-embedding-2` con `output_dimensionality=768` es el balance óptimo entre **calidad semántica** y **costo de almacenamiento** en Supabase.
+- Dimensiones más altas no mejoran significativamente la búsqueda para textos de tickets de ingeniería.
+
+### 7.3 — Por qué caché estricta por ID de Jira
+
+- Para garantizar consistencia absoluta en la planificación, la caché opera exclusivamente sobre el `id_jira`.
+- Si el ticket cambia en Jira, **no se recalcula automáticamente**, garantizando que el equipo tenga un registro "congelado" y estable de la estimación que se discutió.
+- Si un usuario desea actualizar la estimación con los nuevos datos, debe forzar la re-estimación manualmente usando el toggle en la interfaz.
+
+### 7.4 — Por qué truncar la descripción a 300 caracteres antes del LLM
+
+- Evitar timeouts y saturación del contexto del LLM.
+- Los primeros 300 caracteres de una descripción técnica contienen el 90% de la información relevante para comparar complejidad.
+- La búsqueda vectorial ya usa el texto completo; el LLM solo necesita el resumen para razonar sobre el top-10.
+
+### 7.5 — Por qué Monte Carlo y no un promedio ponderado
+
+- Un promedio simple no captura **incertidumbre**. P50 y P85 permiten comunicar el rango de riesgo.
+- El ruido lognormal (`sigma=0.15`) modela la variabilidad natural de la ejecución de tareas de software.
+- 10,000 iteraciones dan resultados estadísticamente estables con un costo computacional despreciable (< 0.1 segundos en local).
+
+### 7.6 — Por qué se usan `st.columns([1, 2, 1])` para la vista inicial
+
+- Las versiones de Streamlit pueden manejar el CSS y los iframes de maneras impredecibles, lo que rompía el diseño centrado de la "landing page".
+- Usar columnas nativas (`[1, 2, 1]`) garantiza que la columna del medio actúe como un contenedor central perfecto y "responsive", independientemente de la versión de Streamlit o del navegador del usuario.
+
+### 7.7 — Ilustración de la Landing Page
+
+- En lugar de dibujar elementos SVG complejos por código (que son difíciles de escalar y estilizar), la vista inicial utiliza un activo de imagen (`diagram.png`) generado por IA y servido localmente.
+- Esto reduce la carga del DOM y permite mantener un estilo visual manuscrito "premium" sin sobrecargar el script de Python.
+
+---
+
+## 8. Variables de Entorno — Referencia Completa
+
+| Variable | Dónde obtenerla | Descripción |
+|---|---|---|
+| `GEMINI_API_KEY` | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | Key para LLM (razonamiento) y embeddings |
+| `SUPABASE_URL` | Dashboard Supabase → Settings → API | URL del proyecto Supabase |
+| `SUPABASE_KEY` | Dashboard Supabase → Settings → API → `service_role` | Key con permisos de escritura |
+| `JIRA_SERVER_URL` | Tu instancia de Atlassian | Ej: `https://miempresa.atlassian.net` |
+| `JIRA_USER_EMAIL` | Email de tu cuenta Jira | El email con el que iniciás sesión |
+| `JIRA_API_TOKEN` | [id.atlassian.com/manage-profile/security/api-tokens](https://id.atlassian.com/manage-profile/security/api-tokens) | Token de API personal de Jira |
+
+> **Nota sobre `SUPABASE_KEY`:** Usar la clave `service_role` (no la `anon`). La `service_role` permite escritura sin restricciones de Row Level Security, necesario para `upsert` en la tabla de caché.
+
+---
+
+## 9. Solución de Problemas Frecuentes
+
+| Problema | Causa probable | Solución |
+|---|---|---|
+| `GEMINI_API_KEY no configurada` | Falta el `.env` o la variable | Verificar que el archivo `.env` existe y tiene la variable correcta |
+| `Error al obtener ticket de Jira: 401` | Token Jira inválido o expirado | Regenerar el API Token en Atlassian |
+| `No se encontraron tickets históricos similares` | La tabla no tiene embeddings | Ejecutar `python scripts/seed_embeddings.py` |
+| `json.JSONDecodeError` en el razonador | El LLM devolvió texto malformado | El modelo intentó usar comillas dobles dentro del JSON. Revisar el prompt en `ai_reasoner.py` |
+
+---
+
+## 10. Tema Visual
+
+Configurado en `.streamlit/config.toml`:
+
+```toml
+[theme]
+base = "dark"
+primaryColor = "#10b981"   # Verde esmeralda (Tailwind emerald-500)
+```
+
+**Colores de la Interfaz:**
+
+| Color | Código | Uso |
+|---|---|---|
+| Blanco suave | `#f9fafb` | Títulos principales |
+| Gris claro | `#d1d5db` | Texto secundario |
+| Gris medio | `#9ca3af` | Subtítulos en cajas |
+| Gris oscuro | `#6b7280` | Detalles y texto de apoyo |
+| Verde esmeralda | `#10b981` | Acento, bordes activos, iconos |
+| Gris borde | `#374151` | Bordes de cajas inactivas |
